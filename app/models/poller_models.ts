@@ -164,6 +164,10 @@ export class PollerSetting extends BaseModel {
   @column()
   declare nearThreshold: number
 
+  /** การแจ้งเตือนคิวที่เก่ากว่านี้ (นาที) ไม่ส่งย้อนหลัง — 0 = ไม่กัน */
+  @column()
+  declare maxAgeMinutes: number
+
   @column.dateTime({ autoCreate: true })
   declare createdAt: DateTime
 

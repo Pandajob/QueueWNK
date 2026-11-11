@@ -11,6 +11,7 @@ const settingsValidator = vine.compile(
     quietStart: vine.string().regex(/^\d{2}:\d{2}$/),
     quietEnd: vine.string().regex(/^\d{2}:\d{2}$/),
     nearThreshold: vine.number().range([1, 50]),
+    maxAgeMinutes: vine.number().withoutDecimals().range([0, 720]),
     departments: vine.array(vine.string()).optional(),
   })
 )
@@ -41,6 +42,7 @@ export default class PollerController {
       quietStart: data.quietStart,
       quietEnd: data.quietEnd,
       nearThreshold: data.nearThreshold,
+      maxAgeMinutes: data.maxAgeMinutes,
     })
     await settings.save()
 

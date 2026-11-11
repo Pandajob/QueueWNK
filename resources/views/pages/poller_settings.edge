@@ -36,10 +36,18 @@
                  value="{{ settings.nearThreshold }}" required />
           <p class="hint">คิวข้างหน้า</p>
         </div>
+        <div class="field">
+          <label for="maxAgeMinutes">ไม่ส่งย้อนหลังเกิน</label>
+          <input type="number" id="maxAgeMinutes" name="maxAgeMinutes" min="0" max="720"
+                 value="{{ settings.maxAgeMinutes }}" required />
+          <p class="hint">นาที (0 = ส่งทุกรายการ)</p>
+        </div>
       </div>
 
       <p class="hint">
-        รายการที่เกิดในช่วงงดส่งจะไม่ถูกทิ้ง แต่ค้างไว้แล้วส่งเมื่อพ้นช่วง
+        รายการคิวที่ค้างส่งนานเกินกำหนด เช่นเกิดช่วงงดส่งกลางคืน จะถูกบันทึกเป็น “ข้าม” แทนการส่งตอนเช้า
+        และหลังระบบอ่านคิวไม่ได้เกิน 5 นาที จะไม่ส่งย้อนหลังให้คนที่มาถึงนานเกินกำหนดแล้ว
+        ส่วนการเตือนนัดหมายไม่นับ เพราะแจ้งล่วงหน้าเป็นวันอยู่แล้ว
       </p>
     </div>
 

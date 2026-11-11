@@ -24,6 +24,18 @@ const WAITING_STATUS = 1
 
 const MAX_ATTEMPTS = 3
 
+/**
+ * ไม่ได้อ่านคิวสำเร็จนานเกินนี้ = รอบถัดไปคือรอบไล่ตามหลังขัดข้อง
+ * ปกติรอบละ 15 วินาที restart ตอน deploy ก็ไม่ถึงนาที
+ */
+const CATCH_UP_GAP_MINUTES = 5
+
+/** เหตุการณ์ที่ส่งช้าแล้วไร้ความหมาย — นัดหมายแจ้งล่วงหน้าเป็นวัน จึงไม่นับ */
+const QUEUE_CASES = new Set<string>(['queue_notify', 'queue_near', 'queue_changed'])
+
+const STALE_VISIT = 'มาเกินกำหนดแล้ว — ไม่ส่งย้อนหลังหลังระบบอ่านคิวไม่ได้'
+const STALE_PENDING = 'ค้างส่งเกินกำหนด — ไม่ส่งย้อนหลัง'
+
 export type QueueRow = {
   vn: string
   hn: string
@@ -51,6 +63,58 @@ function maskCid(cid: string) {
   return cid.length === 13 ? `${cid.slice(0, 4)}xxxxx${cid.slice(9)}` : '***'
 }
 
+/** เวลามาถึงจาก vn (YYMMDDHHMMSS ปี พ.ศ.) คืน null ถ้ารูปแบบไม่ตรง */
+export function visitTimeFromVn(vn: string) {
+  const m = /^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/.exec(vn)
+  if (!m) return null
+
+  const [, yy, month, day, hour, minute, second] = m.map(Number)
+  const time = DateTime.fromObject(
+    { year: 2500 + yy - 543, month, day, hour, minute, second },
+    { zone: 'Asia/Bangkok' }
+  )
+  return time.isValid ? time : null
+}
+
+/**
+ * นานกี่นาทีแล้วที่ไม่ได้อ่านคิวสำเร็จ — ไม่เคยรันหรืออ่านค่าไม่ออกนับเป็นนานไม่จำกัด
+ * เพื่อให้รอบแรกของเครื่องใหม่ไม่ส่งให้ทุกคนที่มาตั้งแต่เช้า
+ */
+export function minutesSinceLastCycle(lastCycleAt: string | null, now: DateTime = DateTime.now()) {
+  const last = lastCycleAt ? DateTime.fromISO(lastCycleAt) : null
+  return last?.isValid ? now.diff(last, 'minutes').minutes : Number.POSITIVE_INFINITY
+}
+
+/** คนนี้มาถึงนานเกินกำหนดแล้วหรือยัง vn อ่านไม่ออกถือว่ายังไม่เกิน จะได้ไม่ตกหล่น */
+export function isStaleVisit(vn: string, maxAgeMinutes: number, now: DateTime = DateTime.now()) {
+  const visitedAt = visitTimeFromVn(vn)
+  return (
+    maxAgeMinutes > 0 &&
+    visitedAt !== null &&
+    now.diff(visitedAt, 'minutes').minutes > maxAgeMinutes
+  )
+}
+
+/**
+ * รายการคิวที่ค้างอยู่นานจนส่งไปก็ไม่ตรงกับสถานการณ์แล้ว
+ * ส่วนใหญ่คือที่เกิดช่วงงดส่งกลางคืนแล้วรอถึง 07:00
+ *
+ * รับ updated_at ไม่ใช่ created_at เพื่อให้ปุ่ม "ส่งใหม่" ที่เจ้าหน้าที่กดเอง
+ * ยังส่งได้ การลองซ้ำเมื่อส่งไม่ผ่านไม่ทำให้ค้างนานเพราะมีเพดาน MAX_ATTEMPTS
+ */
+export function isHeldTooLong(
+  caseKey: string,
+  updatedAt: DateTime,
+  maxAgeMinutes: number,
+  now: DateTime = DateTime.now()
+) {
+  return (
+    maxAgeMinutes > 0 &&
+    QUEUE_CASES.has(caseKey) &&
+    now.diff(updatedAt, 'minutes').minutes > maxAgeMinutes
+  )
+}
+
 export class QueuePoller {
   /** รันหนึ่งรอบ — ตรวจจับแล้วส่ง */
   async runCycle(): Promise<CycleResult> {
@@ -63,10 +127,12 @@ export class QueuePoller {
       dryRun: true,
     }
 
-    const [connection, credential, settings] = await Promise.all([
+    // อ่านก่อนเริ่ม เพราะจะถูกเขียนทับตอนจบรอบนี้
+    const [connection, credential, settings, lastCycleAt] = await Promise.all([
       HosxpConnection.active(),
       MophCredential.active(),
       PollerSetting.current(),
+      Watermark.get('last_cycle_at'),
     ])
 
     if (!connection?.password) {
@@ -88,16 +154,17 @@ export class QueuePoller {
       const rows = await this.#fetchToday(client)
       await this.#syncDepartments(rows)
 
-      const created = await this.#detect(rows, settings)
+      const detected = await this.#detect(rows, settings, this.#isCatchingUp(lastCycleAt, settings))
       const dispatch = await this.#dispatch(client, credential, settings)
 
       await Watermark.set('last_cycle_at', DateTime.now().toISO())
 
       return {
         scanned: rows.length,
-        created,
+        created: detected.created,
         dryRun: settings.dryRun,
         ...dispatch,
+        skipped: dispatch.skipped + detected.skipped,
       }
     } finally {
       await client.close()
@@ -174,8 +241,33 @@ export class QueuePoller {
     }
   }
 
-  /** เทียบกับ snapshot รอบก่อน แล้วสร้างรายการที่ต้องส่ง */
-  async #detect(rows: QueueRow[], settings: PollerSetting) {
+  /**
+   * รอบนี้ตามหลังช่วงที่อ่านคิวไม่ได้หรือเปล่า
+   *
+   * รอบไล่ตามจะเห็นทุกคนที่มาระหว่างขัดข้องเป็น "เพิ่งได้คิว" พร้อมกัน
+   * โดยไม่รู้ว่าเหตุการณ์จริงเกิดตอนไหน ไม่เคยรันเลยก็นับเป็นรอบไล่ตามด้วย
+   */
+  #isCatchingUp(lastCycleAt: string | null, settings: PollerSetting) {
+    if (settings.maxAgeMinutes <= 0) return false
+
+    const gap = minutesSinceLastCycle(lastCycleAt)
+    if (gap <= CATCH_UP_GAP_MINUTES) return false
+
+    logger.warn(
+      `ไม่ได้อ่านคิวมา ${Number.isFinite(gap) ? Math.round(gap) : '—'} นาที — ` +
+        `รอบนี้ไม่ส่งให้คนที่มาเกิน ${settings.maxAgeMinutes} นาทีแล้ว`
+    )
+    return true
+  }
+
+  /**
+   * เทียบกับ snapshot รอบก่อน แล้วสร้างรายการที่ต้องส่ง
+   *
+   * อายุของ visit ใช้กันเฉพาะรอบไล่ตาม ไม่ใช้ทุกรอบ เพราะในวันปกติ
+   * "คิวเปลี่ยน" หนึ่งในสามและ "ใกล้ถึงคิว" ราว 14% เกิดหลังมาถึงเกินชั่วโมง
+   * (ข้อมูล ต.ค.–พ.ย. 2569) คนที่รอนานยังควรได้รับ
+   */
+  async #detect(rows: QueueRow[], settings: PollerSetting, catchingUp: boolean) {
     const enabled = new Set(
       (await DepartmentSetting.query().where('is_enabled', true)).map((d) => d.depcode)
     )
@@ -203,6 +295,7 @@ export class QueuePoller {
     }
 
     let created = 0
+    let skipped = 0
 
     for (const row of rows) {
       const previous = states.get(row.vn)
@@ -232,8 +325,15 @@ export class QueuePoller {
         }
       }
 
+      // ยังบันทึกเป็น "ข้าม" ไว้ ให้ dedup_key กันไม่ให้รอบหน้าสร้างซ้ำ
+      // และเจ้าหน้าที่เห็นในหน้าบันทึกว่าไม่ได้ส่งเพราะอะไร
+      const stale = catchingUp && isStaleVisit(row.vn, settings.maxAgeMinutes)
+
       for (const caseKey of events) {
-        if (await this.#queue(row, caseKey, aheadByVn.get(row.vn) ?? 0)) created++
+        const ahead = aheadByVn.get(row.vn) ?? 0
+        if (!(await this.#queue(row, caseKey, ahead, stale ? STALE_VISIT : null))) continue
+        if (stale) skipped++
+        else created++
       }
 
       await this.#saveState(
@@ -243,11 +343,14 @@ export class QueuePoller {
       )
     }
 
-    return created
+    return { created, skipped }
   }
 
-  /** เขียนรายการที่จะส่งลงคิว dedup_key เป็น UNIQUE จึงกันซ้ำได้แม้รอบซ้อนกัน */
-  async #queue(row: QueueRow, caseKey: AlertCaseKey, ahead: number) {
+  /**
+   * เขียนรายการที่จะส่งลงคิว dedup_key เป็น UNIQUE จึงกันซ้ำได้แม้รอบซ้อนกัน
+   * ถ้ามี skipReason จะบันทึกเป็น "ข้าม" ทันทีโดยไม่ส่ง
+   */
+  async #queue(row: QueueRow, caseKey: AlertCaseKey, ahead: number, skipReason: string | null) {
     const template = await AlertTemplate.findBy('case_key', caseKey)
     if (!template?.isEnabled) return false
 
@@ -274,10 +377,21 @@ export class QueuePoller {
     // แบบนี้จะกลืนเฉพาะกรณี dedup_key ซ้ำเท่านั้น
     const result = await db.rawQuery(
       `INSERT INTO notifications
-         (dedup_key, vn, hn, case_key, dep, depq, payload, status, attempts, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, NOW(), NOW())
+         (dedup_key, vn, hn, case_key, dep, depq, payload, status, attempts, last_error,
+          created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NOW(), NOW())
        ON DUPLICATE KEY UPDATE dedup_key = dedup_key`,
-      [dedupKey, row.vn, row.hn, caseKey, row.dep, row.depq, JSON.stringify(payload)]
+      [
+        dedupKey,
+        row.vn,
+        row.hn,
+        caseKey,
+        row.dep,
+        row.depq,
+        JSON.stringify(payload),
+        skipReason ? 'skipped' : 'pending',
+        skipReason,
+      ]
     )
 
     // mysql2 คืน [ResultSetHeader, fields] — แถวใหม่ได้ affectedRows = 1
@@ -342,6 +456,13 @@ export class QueuePoller {
         : null
 
     for (const notification of pending) {
+      if (isHeldTooLong(notification.caseKey, notification.updatedAt, settings.maxAgeMinutes)) {
+        notification.merge({ status: 'skipped', lastError: STALE_PENDING })
+        await notification.save()
+        result.skipped++
+        continue
+      }
+
       const cid = await this.#resolveCid(client, notification.hn)
 
       if (!cid) {
