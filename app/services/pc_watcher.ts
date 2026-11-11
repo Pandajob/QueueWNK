@@ -7,6 +7,7 @@ import { blocksToPlainText, buildFlexMessages } from '#services/flex_builder'
 import type { ResolvedBlock } from '#services/flex_builder'
 import type { HosxpClient } from '#services/hosxp_client'
 import { withHosxp } from '#services/hosxp_session'
+import { SITE_NAMES, siteByAddress } from '#services/pc_village_sites'
 import { dispatch } from '#services/notify_dispatcher'
 import type { LineMessage } from '#services/notify_client'
 /**
@@ -291,6 +292,7 @@ export class PcWatcher {
     const marks = unique.map(() => '?').join(',')
     const people = await client.select<Record<string, any>>(
       `SELECT p.hn, p.pname, p.fname, p.lname, p.death,
+              p.chwpart, p.amppart, p.tmbpart, p.moopart,
               CONCAT_WS(' ',
                 NULLIF(p.addrpart, ''),
                 CASE WHEN NULLIF(p.moopart,'') IS NULL THEN NULL ELSE CONCAT('ม.', p.moopart) END,
@@ -385,6 +387,7 @@ export class PcWatcher {
       const filled = fresh.map((r) => {
         const p = people.get(r.hn) ?? {}
         const s = r.vn ? (sites.get(String(r.vn)) ?? {}) : {}
+        const site = pickSite(siteByAddress(p), s)
         return {
           ...r,
           pname: p.pname ?? null,
@@ -393,9 +396,7 @@ export class PcWatcher {
           addr: p.addr ?? null,
           tel: p.tel ?? null,
           death: p.death ?? null,
-          hospsub: s.hospsub ?? null,
-          hospsub_name: s.hospsub_name ?? null,
-          in_district: s.in_district ?? 0,
+          ...site,
         } as PcRow
       })
 
@@ -783,14 +784,21 @@ export class PcWatcher {
         }
 
         /**
-         * รพ.สต. ตามสิทธิของการมาครั้งล่าสุด — เดิมใช้ค่าจาก visit ที่วินิจฉัยครั้งแรก
-         * พอผู้ป่วยย้ายสิทธิหรือ visit นั้นลงไว้ผิด รายชื่อจะค้างอยู่ รพ.สต. เก่าตลอดไป
-         * และ รพ.สต. ที่ดูแลจริงมองไม่เห็นเคส ข้าม visit ที่ไม่ได้ลงสถานพยาบาลรอง
+         * รพ.สต. ที่รับผิดชอบ — ตามที่อยู่ก่อน (ตารางหมู่บ้านของ สสอ.) ถ้าอยู่นอกอำเภอ
+         * หรือหมู่ไม่อยู่ในรายการ ใช้สิทธิของการมาครั้งล่าสุดแทน
+         *
+         * เดิมใช้ค่าจาก visit ที่วินิจฉัยครั้งแรกแล้วไม่เปลี่ยนอีก พอย้ายบ้านหรือย้ายสิทธิ
+         * รายชื่อค้างอยู่ รพ.สต. เก่าตลอดไป ฝั่งสิทธิข้าม visit ที่ไม่ได้ลงสถานพยาบาลรอง
          * ไม่งั้นมา ER ครั้งเดียวเคสจะหลุดเป็น "ไม่ระบุ" ทั้งที่สิทธิไม่ได้เปลี่ยน
          *
-         * ผู้ป่วยที่ทีมเพิ่มเองเติมให้เฉพาะรายที่ยังไม่ได้เลือก ไม่ทับค่าที่ทีมตั้งใจเลือก
+         * ผู้ป่วยที่ทีมเพิ่มเอง — ที่อยู่ในอำเภอทับค่าที่เลือกไว้ เพราะเป็นกติกาแบ่งเขต
+         * ที่ตกลงกันแล้ว ส่วนค่าจากสิทธิเติมให้เฉพาะรายที่ยังไม่ได้เลือก
          */
-        const latestSites = await client.select<Record<string, any>>(
+        const addresses = await client.select<Record<string, any>>(
+          `SELECT hn, chwpart, amppart, tmbpart, moopart FROM patient WHERE hn IN (${marks})`,
+          chunk
+        )
+        const latestVisit = await client.select<Record<string, any>>(
           `SELECT v.hn, v.hospsub, h.name AS hospsub_name,
                   CASE WHEN h.chwpart = hc.chwpart AND h.amppart = hc.amppart THEN 1 ELSE 0 END
                     AS in_district
@@ -803,23 +811,45 @@ export class PcWatcher {
              LEFT JOIN hospcode hc ON hc.hospcode = oc.hospitalcode`,
           chunk
         )
-        for (const r of latestSites) {
-          const site = {
-            hospsub: String(r.hospsub),
-            hospsub_name: r.hospsub_name ? String(r.hospsub_name) : null,
-            in_district: Number(r.in_district) === 1 ? 1 : 0,
-          }
+        const visitOf = new Map(latestVisit.map((r) => [String(r.hn), r]))
+
+        for (const a of addresses) {
+          const hn = String(a.hn)
+          const byAddress = siteByAddress(a)
+          const visit = visitOf.get(hn)
+          const site = pickSite(byAddress, visit ?? {})
+          // <=> เทียบ NULL ได้ — รายนอกเขตที่ถูกล้างเป็น NULL ต้องไม่ถูกเขียนซ้ำทุกรอบ
+          const differs = (q: any) =>
+            q.whereRaw('NOT (hospsub <=> ? AND hospsub_name <=> ?)', [
+              site.hospsub,
+              site.hospsub_name,
+            ])
+
+          /**
+           * ห้ามใส่ created_at: db.raw('created_at') ตรงนี้ — RawBuilder ของ Lucid ส่งเข้า
+           * knex update ไม่ได้ ถูกแปลงเป็นข้อความ แล้ว MariaDB (ALLOW_INVALID_DATES)
+           * เก็บเป็น 0000-00-00 วันเข้าทะเบียนหายไป 517 รายเมื่อ ต.ค. 2569 ทั้งสองตารางนี้
+           * ไม่มี ON UPDATE แล้ว (migration 930 / bpfollow 060) ไม่ต้องกันอะไร
+           */
           const changed = await db
             .from('pc_seen')
-            .where('hn', String(r.hn))
-            .where((q) => q.whereNull('hospsub').orWhereNot('hospsub', site.hospsub))
-            .update({ ...site, created_at: db.raw('created_at') })
+            .where('hn', hn)
+            .where(differs)
+            .update(site)
           sites += Number(changed) || 0
+
+          // ผู้ป่วยที่ทีมเพิ่มเอง — ทับเมื่อที่อยู่อยู่ในอำเภอ หรือค่าเดิมไม่ใช่หน่วยบริการ
+          // ของอำเภอ (ว่าง หรือเป็น รพ.สต. ต่างจังหวัด) ไม่งั้นเคารพค่าที่ทีมเลือก
           await db
             .from('bp_pc_patients')
-            .where('hn', String(r.hn))
-            .where((q) => q.whereNull('hospsub').orWhere('hospsub', ''))
-            .update({ ...site, created_at: db.raw('created_at') })
+            .where('hn', hn)
+            .where(differs)
+            .where((q) =>
+              byAddress
+                ? q
+                : q.whereNull('hospsub').orWhereNotIn('hospsub', Object.keys(SITE_NAMES))
+            )
+            .update(site)
             .catch(() => {})
         }
       }
@@ -898,4 +928,26 @@ export class PcWatcher {
       }
     })
   }
+}
+
+/**
+ * รพ.สต. ของผู้ป่วย — ตามที่อยู่ก่อน ถ้าไม่ได้ใช้สถานพยาบาลรองตามสิทธิ
+ *
+ * รับเฉพาะ 12 หน่วยบริการของอำเภอ (รพ.สต. 11 แห่ง + โรงพยาบาล) — ผู้ป่วยต่างจังหวัด
+ * ที่สิทธิอยู่ รพ.สต. ที่อื่น ทีมในอำเภอไม่มีใครไปตามได้ ถ้าเก็บชื่อนั้นไว้รายงานจะมีชีต
+ * ของ รพ.สต. ที่ไม่มีอยู่จริงในอำเภอ จึงปล่อยว่าง ให้ไปรวมเป็น "นอกเขตอำเภอ" ซึ่งทุก
+ * พื้นที่มองเห็นร่วมกัน ชื่อเอาจากตารางของ สสอ. เพราะ hospcode ของ HOSxP บางแห่งสะกดผิด
+ */
+function pickSite(
+  byAddress: string | null,
+  visit: { hospsub?: string | null; hospsub_name?: string | null; in_district?: number | null }
+): { hospsub: string | null; hospsub_name: string | null; in_district: number } {
+  if (byAddress) {
+    return { hospsub: byAddress, hospsub_name: SITE_NAMES[byAddress] ?? null, in_district: 1 }
+  }
+  const code = visit.hospsub ? String(visit.hospsub) : null
+  if (code && SITE_NAMES[code]) {
+    return { hospsub: code, hospsub_name: SITE_NAMES[code], in_district: 1 }
+  }
+  return { hospsub: null, hospsub_name: null, in_district: 0 }
 }
