@@ -2,7 +2,7 @@ import { DateTime } from 'luxon'
 import logger from '@adonisjs/core/services/logger'
 import db from '@adonisjs/lucid/services/db'
 
-import { CdcuSetting, NotifyGroup } from '#models/notify_system'
+import { CdcuSeen, CdcuSetting, NotifyGroup } from '#models/notify_system'
 import { Watermark } from '#models/poller_models'
 import type { HosxpClient } from '#services/hosxp_client'
 import { withHosxp } from '#services/hosxp_session'
@@ -16,6 +16,9 @@ const LAST_SENT_KEY = 'cdcu:last_sent_at'
 
 /** อ่านทีละไม่เกินเท่านี้ กันกรณีมีคนคีย์ย้อนหลังทีเดียวเป็นร้อยเคส */
 const BATCH = 100
+
+/** name506.code ของอาการอัมพาตกล้ามเนื้ออ่อนปวกเปียกเฉียบพลัน (AFP) */
+export const AFP_CODE = 65
 
 export type SurveilRow = {
   sv_number: number
@@ -36,6 +39,8 @@ export type SurveilRow = {
   lname: string | null
   mobile_phone: string | null
   home_phone: string | null
+  /** อายุ (ปีเต็ม) ณ วันที่มารับบริการ null = ไม่มีวันเกิดใน patient */
+  age_y: number | null
 }
 
 /**
@@ -55,7 +60,8 @@ const SELECT_CASES = `
          s.report_date, s.vstdate, s.ptstat, r.name AS status_name,
          s.moo, a.name AS tambon, s.department, s.last_update,
          p.pname, p.fname, p.lname,
-         p.mobile_phone_number AS mobile_phone, p.hometel AS home_phone
+         p.mobile_phone_number AS mobile_phone, p.hometel AS home_phone,
+         TIMESTAMPDIFF(YEAR, p.birthday, COALESCE(s.vstdate, s.report_date)) AS age_y
     FROM surveil_member s
     LEFT JOIN name506 n ON n.code = s.code506
     LEFT JOIN report506status r ON r.code = s.ptstat
@@ -101,10 +107,41 @@ export function phoneOf(row: Pick<SurveilRow, 'mobile_phone' | 'home_phone'>) {
   return raw.split(/[,;/]/)[0].trim().slice(0, 20)
 }
 
+export type CdcuFilter = Pick<CdcuSetting, 'afpMaxAge' | 'repeatDays'>
+
+/**
+ * เหตุที่เคสนี้ไม่ควรเข้ากลุ่ม SRRT — null = แจ้งตามปกติ
+ *
+ * AFP เฝ้าระวังเพื่อหาโปลิโอในเด็กต่ำกว่า 15 ปี ผู้ใหญ่อัมพาตครึ่งซีกจาก
+ * หลอดเลือดสมองไม่เข้านิยาม แต่ HOSxP ลงทะเบียนให้ทุกครั้งที่วินิจฉัย G81.x
+ * อายุที่อ่านไม่ได้ (ไม่มีวันเกิด) ยังแจ้ง เพราะพลาดเด็กจริงหนึ่งรายแพงกว่า
+ *
+ * `priorReports` = จำนวนรายงานโรคเดียวกันของคนเดิมที่มาก่อนหน้าภายใน repeatDays
+ */
+export function skipReasonOf(
+  row: Pick<SurveilRow, 'code506' | 'age_y'>,
+  filter: CdcuFilter,
+  priorReports: number
+): string | null {
+  const age = row.age_y === null || row.age_y === undefined ? null : Number(row.age_y)
+
+  if (row.code506 === AFP_CODE && filter.afpMaxAge > 0 && age !== null && age >= filter.afpMaxAge) {
+    return `AFP อายุ ${age} ปี — แจ้งเฉพาะต่ำกว่า ${filter.afpMaxAge} ปี`
+  }
+
+  if (filter.repeatDays > 0 && priorReports > 0) {
+    return `รายงานโรคนี้ซ้ำภายใน ${filter.repeatDays} วัน`
+  }
+
+  return null
+}
+
 export type CdcuTickResult = {
   scanned: number
   matched: number
   sent: number
+  /** ตรงโรคที่เฝ้าแต่ถูกตัวกรองตัดออก */
+  filtered: number
   note?: string
 }
 
@@ -166,7 +203,7 @@ export class CdcuWatcher {
 
   /** ตรวจรอบเดียว */
   async tick(): Promise<CdcuTickResult> {
-    const empty: CdcuTickResult = { scanned: 0, matched: 0, sent: 0 }
+    const empty: CdcuTickResult = { scanned: 0, matched: 0, sent: 0, filtered: 0 }
 
     const settings = await CdcuSetting.current()
     if (!settings.isEnabled) return { ...empty, note: 'ปิดการเฝ้าระวังอยู่' }
@@ -191,7 +228,14 @@ export class CdcuWatcher {
       await Watermark.set(WATERMARK_KEY, baseline)
 
       logger.info({ baseline }, 'CDCU — ตั้งหลักที่เคสล่าสุด จะแจ้งเฉพาะเคสที่เข้ามาหลังจากนี้')
-      return { scanned: 0, matched: 0, sent: 0, note: 'ตั้งหลักครั้งแรก' }
+      return { scanned: 0, matched: 0, sent: 0, filtered: 0, note: 'ตั้งหลักครั้งแรก' }
+    }
+
+    // ยังไม่ครบรอบรวบส่ง — ไม่อ่าน ไม่ขยับอะไรเลย รอบที่พ้นช่วงจะเห็นเคสที่สะสมไว้ครบ
+    // ก่อน 0.5.8 เช็กหลังบันทึก cdcu_seen และขยับ watermark ไปแล้ว เคสที่เข้ามา
+    // ระหว่างช่วงนี้จึงหายเงียบ (ก.ย.–พ.ย. 2569 หาย 209 จาก 355 ราย)
+    if (await this.#throttled(settings)) {
+      return { scanned: 0, matched: 0, sent: 0, filtered: 0, note: 'รอรวบเคสส่งรอบถัดไป' }
     }
 
     const rows = await client.select<SurveilRow>(
@@ -202,17 +246,30 @@ export class CdcuWatcher {
       [Number(last)]
     )
 
-    if (!rows.length) return { scanned: 0, matched: 0, sent: 0 }
+    if (!rows.length) return { scanned: 0, matched: 0, sent: 0, filtered: 0 }
 
     const fresh: SurveilRow[] = []
     for (const row of rows) {
       if (await this.#markSeen(row)) fresh.push(row)
     }
 
-    const matched = fresh.filter((row) => settings.watches(row.code506))
+    const matched: SurveilRow[] = []
+    let filtered = 0
+
+    for (const row of fresh.filter((candidate) => settings.watches(candidate.code506))) {
+      const prior = await this.#priorReports(client, row, settings.repeatDays)
+      const reason = skipReasonOf(row, settings, prior)
+
+      if (reason) {
+        filtered++
+        await this.#markSkipped(row, reason)
+      } else {
+        matched.push(row)
+      }
+    }
 
     let sent = 0
-    if (matched.length && !(await this.#throttled(settings))) {
+    if (matched.length) {
       const group = await NotifyGroup.find(settings.groupId!)
 
       if (group) {
@@ -224,14 +281,51 @@ export class CdcuWatcher {
         })
         sent = outcome.sent
 
-        if (outcome.sent) await Watermark.set(LAST_SENT_KEY, DateTime.now().toISO()!)
+        if (outcome.sent) {
+          await Watermark.set(LAST_SENT_KEY, DateTime.now().toISO()!)
+          await CdcuSeen.query()
+            .whereIn(
+              'sv_number',
+              matched.map((row) => row.sv_number)
+            )
+            .update({ notified: true })
+        }
       }
+    }
+
+    if (filtered) {
+      logger.info({ filtered }, 'CDCU — ตัวกรองตัดเคสที่ไม่เข้าเกณฑ์แจ้งกลุ่ม')
     }
 
     // ขยับ watermark หลังบันทึก cdcu_seen แล้วเท่านั้น
     await Watermark.set(WATERMARK_KEY, String(rows[rows.length - 1].sv_number))
 
-    return { scanned: rows.length, matched: matched.length, sent }
+    return { scanned: rows.length, matched: matched.length, sent, filtered }
+  }
+
+  /**
+   * รายงานโรคเดียวกันของคนเดิมที่ลงไว้ก่อนหน้าภายใน `days` วัน
+   *
+   * นับจาก HOSxP ตรง ๆ ไม่ใช่จาก cdcu_seen เพราะต้องรวมรายงานก่อนเปิดระบบด้วย
+   * และไม่อยากเก็บ HN ไว้ในฐานของเราเพิ่ม — ตารางมีหมื่นกว่าแถว สแกนได้สบาย
+   */
+  async #priorReports(client: HosxpClient, row: SurveilRow, days: number) {
+    if (days <= 0 || !row.hn || row.code506 === null) return 0
+
+    const [result] = await client.select<{ n: number }>(
+      `SELECT COUNT(*) AS n
+         FROM surveil_member
+        WHERE hn = ? AND code506 = ? AND sv_number < ?
+          AND report_date >= DATE_SUB(COALESCE(?, CURDATE()), INTERVAL ? DAY)`,
+      [row.hn, row.code506, row.sv_number, row.report_date, days]
+    )
+    return Number(result?.n ?? 0)
+  }
+
+  async #markSkipped(row: SurveilRow, reason: string) {
+    await CdcuSeen.query()
+      .where('sv_number', row.sv_number)
+      .update({ skip_reason: reason.slice(0, 255) })
   }
 
   /** true = เพิ่งเห็นครั้งแรก */

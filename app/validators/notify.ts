@@ -94,6 +94,8 @@ export const cdcuValidator = vine.compile(
     quietStart: vine.string().regex(/^\d{2}:\d{2}$/),
     quietEnd: vine.string().regex(/^\d{2}:\d{2}$/),
     throttleMinutes: vine.number().range([1, 1440]),
+    afpMaxAge: vine.number().withoutDecimals().range([0, 120]),
+    repeatDays: vine.number().withoutDecimals().range([0, 365]),
   })
 )
 

@@ -47,7 +47,7 @@ export default class CdcuCheck extends BaseCommand {
 
   async run() {
     const { CdcuSetting, NotifyGroup } = await import('#models/notify_system')
-    const { CdcuWatcher, revealOf } = await import('#services/cdcu_watcher')
+    const { CdcuWatcher, revealOf, skipReasonOf } = await import('#services/cdcu_watcher')
     const { dispatch } = await import('#services/notify_dispatcher')
 
     const settings = await CdcuSetting.current()
@@ -103,13 +103,14 @@ export default class CdcuCheck extends BaseCommand {
       rangeLabel = `${thaiDate(from)} – ${thaiDate(to)}`
 
       // กรองด้วยรายการโรคที่เฝ้าจริง ไม่งั้นตัวอย่างจะไม่ตรงกับที่ระบบจะส่งเอง
-      rows = found.filter((row) => settings.watches(row.code506))
+      // ตัวกรองอายุ AFP ด้วย ส่วนกรองรายงานซ้ำต้องนับจาก HOSxP ทีละเคส ไม่ทำในตัวอย่างนี้
+      rows = found.filter((row) => settings.watches(row.code506) && !skipReasonOf(row, settings, 0))
       const dropped = found.length - rows.length
 
       if (!rows.length) {
         this.logger.error(
           `ช่วง ${rangeLabel} ไม่มีเคสที่อยู่ในรายการโรคที่เฝ้า` +
-            (dropped ? ` (มี ${dropped} เคสแต่เป็นโรคที่ไม่ได้เฝ้า)` : '')
+            (dropped ? ` (มี ${dropped} เคสแต่เป็นโรคที่ไม่ได้เฝ้าหรือถูกตัวกรอง)` : '')
         )
         this.exitCode = 1
         return
@@ -117,7 +118,7 @@ export default class CdcuCheck extends BaseCommand {
 
       this.logger.info(
         `ช่วง ${rangeLabel} — ใช้ ${rows.length} ราย` +
-          (dropped ? ` ข้าม ${dropped} รายที่ไม่ได้อยู่ในรายการโรคที่เฝ้า` : '') +
+          (dropped ? ` ข้าม ${dropped} รายที่ไม่ได้อยู่ในรายการโรคที่เฝ้าหรือถูกตัวกรอง` : '') +
           (found.length === limit ? ` (ชนเพดาน ${limit} เพิ่ม --limit ถ้าต้องการมากกว่านี้)` : '')
       )
     } else {
@@ -263,6 +264,7 @@ function demoRows(): SurveilRow[] {
     ptstat: '1',
     status_name: 'กำลังรักษา',
     last_update: null,
+    age_y: 30,
   }
 
   return [

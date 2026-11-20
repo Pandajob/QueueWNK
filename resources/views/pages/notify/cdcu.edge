@@ -81,6 +81,33 @@
     </div>
 
     <div class="panel">
+      <h2 class="panel-title">ตัวกรองก่อนแจ้ง</h2>
+
+      <div class="row">
+        <div class="field">
+          <label for="afpMaxAge">แจ้ง AFP เฉพาะอายุต่ำกว่า</label>
+          <input type="number" id="afpMaxAge" name="afpMaxAge" min="0" max="120"
+                 required value="{{ settings.afpMaxAge }}" />
+          <p class="hint">ปี (0 = แจ้งทุกอายุ)</p>
+        </div>
+        <div class="field">
+          <label for="repeatDays">ไม่แจ้งคนเดิมโรคเดิมซ้ำภายใน</label>
+          <input type="number" id="repeatDays" name="repeatDays" min="0" max="365"
+                 required value="{{ settings.repeatDays }}" />
+          <p class="hint">วัน (0 = แจ้งทุกรายงาน)</p>
+        </div>
+      </div>
+
+      <p class="hint">
+        การเฝ้าระวัง AFP มีไว้หาโปลิโอในเด็กต่ำกว่า 15 ปี แต่ทะเบียนของ รพ. มีผู้สูงอายุอัมพาตครึ่งซีก (G81.x)
+        ถูกลงเป็น AFP ซ้ำทุกครั้งที่มาตามนัด จนกลุ่มได้ข้อความ “เคสใหม่” ที่ไม่ต้องสอบสวน
+        <br />
+        เคสที่ถูกกรองยังอยู่ในทะเบียน HOSxP ตามเดิม และขึ้นในตาราง "เคสล่าสุด" ข้างล่างพร้อมเหตุผล
+        — ผู้ป่วยที่ไม่มีวันเกิดในระบบยังแจ้งตามปกติ
+      </p>
+    </div>
+
+    <div class="panel">
       <h2 class="panel-title">ข้อมูลที่ส่งเข้ากลุ่ม</h2>
 
       <label class="checkbox">
@@ -184,6 +211,7 @@
               <th>วันที่รายงาน</th>
               <th>โรค</th>
               <th>ICD-10</th>
+              <th class="right">อายุ</th>
               @if (settings.includeName)
                 <th>ชื่อ-สกุล</th>
               @end
@@ -196,7 +224,7 @@
               <th>ตำบล / หมู่</th>
               <th>แผนก</th>
               <th>สถานะ</th>
-              <th>แจ้งแล้ว</th>
+              <th>การแจ้ง</th>
             </tr>
           </thead>
           <tbody>
@@ -206,6 +234,7 @@
                 <td>{{ row.report_date ?? '—' }}</td>
                 <td>{{ row.disease_name ?? '—' }}</td>
                 <td>{{ row.pdx ?? '—' }}</td>
+                <td class="right">{{ row.age_y ?? '—' }}</td>
                 @if (settings.includeName)
                   <td>{{ ((row.pname ?? '') + (row.fname ?? '') + ' ' + (row.lname ?? '')).trim() || '—' }}</td>
                 @end
@@ -222,7 +251,13 @@
                 <td>{{ row.department ?? '—' }}</td>
                 <td>{{ row.status_name ?? '—' }}</td>
                 <td>
-                  @if (notifiedBySv.has(row.sv_number))
+                  @let(seen = notifiedBySv.get(row.sv_number))
+                  @if (seen && seen.skipReason)
+                    <span class="tag skipped">ไม่แจ้ง</span>
+                    <div class="hint">{{ seen.skipReason }}</div>
+                  @elseif (seen && seen.notified)
+                    <span class="tag sent">แจ้งแล้ว</span>
+                  @elseif (seen)
                     <span class="tag sent">เห็นแล้ว</span>
                   @else
                     <span class="tag muted">—</span>

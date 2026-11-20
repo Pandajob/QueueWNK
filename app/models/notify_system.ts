@@ -452,6 +452,14 @@ export class CdcuSetting extends BaseModel {
   @column()
   declare throttleMinutes: number
 
+  /** แจ้ง AFP เฉพาะอายุต่ำกว่าเท่านี้ 0 = ไม่กรอง */
+  @column()
+  declare afpMaxAge: number
+
+  /** ไม่แจ้งคนเดิมโรคเดิมที่เคยรายงานภายในกี่วัน 0 = ไม่กรอง */
+  @column()
+  declare repeatDays: number
+
   @column.dateTime({ autoCreate: true })
   declare createdAt: DateTime
 
@@ -621,6 +629,10 @@ export class CdcuSeen extends BaseModel {
 
   @column()
   declare notified: boolean
+
+  /** เหตุที่ไม่แจ้งเข้ากลุ่ม null = ผ่านตัวกรอง */
+  @column()
+  declare skipReason: string | null
 
   @column.dateTime({ autoCreate: true })
   declare createdAt: DateTime

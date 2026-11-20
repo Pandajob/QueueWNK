@@ -89,8 +89,10 @@ export default class NotifyWatch extends BaseCommand {
 
     try {
       const result = await cdcu.tick()
-      if (result.sent) {
-        this.logger.info(`CDCU: เคสใหม่ ${result.matched} · แจ้งแล้ว ${result.sent}`)
+      if (result.sent || result.filtered) {
+        this.logger.info(
+          `CDCU: เคสใหม่ ${result.matched} · แจ้งแล้ว ${result.sent} · ตัวกรองตัด ${result.filtered}`
+        )
       }
       parts.push(result.note ?? `CDCU ${result.scanned} เคส`)
     } catch (error) {

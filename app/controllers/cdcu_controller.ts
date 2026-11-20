@@ -54,6 +54,8 @@ export default class CdcuController {
       quietStart: data.quietStart,
       quietEnd: data.quietEnd,
       throttleMinutes: data.throttleMinutes,
+      afpMaxAge: data.afpMaxAge,
+      repeatDays: data.repeatDays,
     })
     await settings.save()
 
