@@ -47,7 +47,8 @@ export default class CdcuCheck extends BaseCommand {
 
   async run() {
     const { CdcuSetting, NotifyGroup } = await import('#models/notify_system')
-    const { CdcuWatcher, revealOf, skipReasonOf } = await import('#services/cdcu_watcher')
+    const { CdcuWatcher, chunkCases, revealOf, skipReasonOf } =
+      await import('#services/cdcu_watcher')
     const { dispatch } = await import('#services/notify_dispatcher')
 
     const settings = await CdcuSetting.current()
@@ -141,7 +142,7 @@ export default class CdcuCheck extends BaseCommand {
     if (!this.demo) this.logger.info('ไม่บันทึกว่าแจ้งแล้ว และไม่ขยับตัวนับของตัวเฝ้าระวัง')
 
     // ย้อนหลังหลายวันมักยาวเกินหนึ่งข้อความ ซอยตามจำนวนเคสจนกว่าจะพอดีเพดาน
-    const chunks = chunkRows(rows, (part) => watcher.buildMessage(part, reveal))
+    const chunks = chunkCases(rows, (part) => watcher.buildMessage(part, reveal))
 
     for (const [index, part] of chunks.entries()) {
       const text = watcher.buildMessage(part, reveal)
@@ -234,25 +235,6 @@ function isoDate(input: string) {
 function thaiDate(iso: string) {
   const date = DateTime.fromISO(iso)
   return `${date.day}/${date.month}/${date.year + 543}`
-}
-
-/** ซอยรายการเคสให้แต่ละข้อความไม่เกินเพดานที่ dispatcher จะตัดทิ้ง */
-function chunkRows(rows: SurveilRow[], build: (part: SurveilRow[]) => string, max = 3800) {
-  const chunks: SurveilRow[][] = []
-  let current: SurveilRow[] = []
-
-  for (const row of rows) {
-    const next = [...current, row]
-    if (current.length && [...build(next)].length > max) {
-      chunks.push(current)
-      current = [row]
-    } else {
-      current = next
-    }
-  }
-
-  if (current.length) chunks.push(current)
-  return chunks
 }
 
 /** ข้อมูลสมมติ ชื่อกับเบอร์ไม่ใช่ของใครจริง ใช้ดูรูปแบบข้อความได้โดยไม่แตะข้อมูลผู้ป่วย */

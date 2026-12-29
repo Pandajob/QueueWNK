@@ -136,6 +136,45 @@ export function skipReasonOf(
   return null
 }
 
+export type CdcuMessageOptions = {
+  /** แทนบรรทัดหัว "เคสเฝ้าระวังโรค (506) ใหม่" — ใช้ตอนส่งย้อนหลัง */
+  heading?: string
+  /** ใส่วันที่รายงานท้ายแต่ละเคส จำเป็นเมื่อเคสไม่ใช่ของวันนี้ */
+  showDate?: boolean
+}
+
+export type CdcuFilterResult = {
+  keep: SurveilRow[]
+  skipped: { row: SurveilRow; reason: string }[]
+}
+
+/** 2026-09-05 → 5/9/69 */
+function shortThaiDate(iso: string | null) {
+  if (!iso) return null
+  const date = DateTime.fromISO(String(iso).slice(0, 10))
+  if (!date.isValid) return null
+  return `${date.day}/${date.month}/${String(date.year + 543).slice(2)}`
+}
+
+/** ซอยรายการเคสให้แต่ละข้อความไม่เกินเพดานที่ dispatcher จะตัดทิ้ง */
+export function chunkCases(rows: SurveilRow[], build: (part: SurveilRow[]) => string, max = 3800) {
+  const chunks: SurveilRow[][] = []
+  let current: SurveilRow[] = []
+
+  for (const row of rows) {
+    const next = [...current, row]
+    if (current.length && [...build(next)].length > max) {
+      chunks.push(current)
+      current = [row]
+    } else {
+      current = next
+    }
+  }
+
+  if (current.length) chunks.push(current)
+  return chunks
+}
+
 export type CdcuTickResult = {
   scanned: number
   matched: number
@@ -174,6 +213,66 @@ export class CdcuWatcher {
         [from, to, limit]
       )
     )
+  }
+
+  /** เคสตามเลข sv_number เรียงเก่าไปใหม่ */
+  async casesBySv(svNumbers: number[]) {
+    if (!svNumbers.length) return []
+
+    return withHosxp(async (client) => {
+      const rows: SurveilRow[] = []
+      for (let index = 0; index < svNumbers.length; index += 200) {
+        const part = svNumbers.slice(index, index + 200)
+        rows.push(
+          ...(await client.select<SurveilRow>(
+            `${SELECT_CASES}
+              WHERE s.sv_number IN (${part.map(() => '?').join(', ')})
+              ORDER BY s.sv_number`,
+            part
+          ))
+        )
+      }
+      return rows.sort((a, b) => a.sv_number - b.sv_number)
+    })
+  }
+
+  /**
+   * เคสที่ระบบเห็นแล้วแต่ไม่เคยถึงกลุ่ม — จากบั๊ก throttle ก่อน 0.5.8 หรือส่งล้มเหลว
+   *
+   * ก่อน 0.5.8 ไม่เคยบันทึก `notified` จึงดูจากเวลาแทน: ตัวเฝ้าระวังบันทึก cdcu_seen
+   * กับส่งข้อความในรอบเดียวกัน เคสที่ไม่มีข้อความ cdcu ที่ส่งสำเร็จภายในไม่กี่วินาที
+   * หลังบันทึกคือเคสที่ตกหล่น ตั้งแต่ 0.5.8 แถวที่ส่งแล้วมี notified = 1
+   */
+  async missedSvNumbers() {
+    const [rows] = await db.rawQuery(
+      `SELECT s.sv_number
+         FROM cdcu_seen s
+        WHERE s.notified = 0 AND s.skip_reason IS NULL
+          AND NOT EXISTS (
+                SELECT 1 FROM notify_messages m
+                 WHERE m.source = 'cdcu' AND m.status = 'sent'
+                   AND m.created_at BETWEEN s.created_at - INTERVAL 5 SECOND
+                                        AND s.created_at + INTERVAL 30 SECOND)
+        ORDER BY s.sv_number`
+    )
+    return (rows as { sv_number: number }[]).map((row) => Number(row.sv_number))
+  }
+
+  /** แยกเคสที่ควรแจ้งออกจากเคสที่ตัวกรองตัด ใช้ทั้งตัวเฝ้าระวังและการส่งย้อนหลัง */
+  async filterCases(rows: SurveilRow[], settings: CdcuSetting) {
+    return withHosxp((client) => this.#filter(client, rows, settings))
+  }
+
+  /** บันทึกผลลงทะเบียนของเรา ให้หน้า CDCU บอกได้ว่าเคสไหนแจ้งหรือไม่แจ้งเพราะอะไร */
+  async markNotified(svNumbers: number[]) {
+    if (!svNumbers.length) return
+    await CdcuSeen.query().whereIn('sv_number', svNumbers).update({ notified: true })
+  }
+
+  async markSkipped(row: SurveilRow, reason: string) {
+    await CdcuSeen.query()
+      .where('sv_number', row.sv_number)
+      .update({ skip_reason: reason.slice(0, 255) })
   }
 
   /** สรุปรายโรคในช่วงที่ผ่านมา ใช้ทำแดชบอร์ดหน้า CDCU */
@@ -253,20 +352,9 @@ export class CdcuWatcher {
       if (await this.#markSeen(row)) fresh.push(row)
     }
 
-    const matched: SurveilRow[] = []
-    let filtered = 0
-
-    for (const row of fresh.filter((candidate) => settings.watches(candidate.code506))) {
-      const prior = await this.#priorReports(client, row, settings.repeatDays)
-      const reason = skipReasonOf(row, settings, prior)
-
-      if (reason) {
-        filtered++
-        await this.#markSkipped(row, reason)
-      } else {
-        matched.push(row)
-      }
-    }
+    const { keep: matched, skipped } = await this.#filter(client, fresh, settings)
+    const filtered = skipped.length
+    for (const { row, reason } of skipped) await this.markSkipped(row, reason)
 
     let sent = 0
     if (matched.length) {
@@ -283,12 +371,7 @@ export class CdcuWatcher {
 
         if (outcome.sent) {
           await Watermark.set(LAST_SENT_KEY, DateTime.now().toISO()!)
-          await CdcuSeen.query()
-            .whereIn(
-              'sv_number',
-              matched.map((row) => row.sv_number)
-            )
-            .update({ notified: true })
+          await this.markNotified(matched.map((row) => row.sv_number))
         }
       }
     }
@@ -322,10 +405,23 @@ export class CdcuWatcher {
     return Number(result?.n ?? 0)
   }
 
-  async #markSkipped(row: SurveilRow, reason: string) {
-    await CdcuSeen.query()
-      .where('sv_number', row.sv_number)
-      .update({ skip_reason: reason.slice(0, 255) })
+  /** เฉพาะโรคที่เฝ้า แล้วผ่านตัวกรองอายุ AFP กับรายงานซ้ำ */
+  async #filter(
+    client: HosxpClient,
+    rows: SurveilRow[],
+    settings: CdcuSetting
+  ): Promise<CdcuFilterResult> {
+    const result: CdcuFilterResult = { keep: [], skipped: [] }
+
+    for (const row of rows.filter((candidate) => settings.watches(candidate.code506))) {
+      const prior = await this.#priorReports(client, row, settings.repeatDays)
+      const reason = skipReasonOf(row, settings, prior)
+
+      if (reason) result.skipped.push({ row, reason })
+      else result.keep.push(row)
+    }
+
+    return result
   }
 
   /** true = เพิ่งเห็นครั้งแรก */
@@ -358,10 +454,10 @@ export class CdcuWatcher {
    * เลขบัตรประชาชนไม่มีทางหลุด ไม่ได้ดึงมาตั้งแต่ชั้น SQL ทั้งที่ surveil_member
    * มีคอลัมน์ cid อยู่ และ dispatcher ยังตัดเลข 13 หลักทิ้งซ้ำอีกชั้น
    */
-  buildMessage(rows: SurveilRow[], reveal: CdcuReveal) {
+  buildMessage(rows: SurveilRow[], reveal: CdcuReveal, options: CdcuMessageOptions = {}) {
     const now = DateTime.now().setZone('Asia/Bangkok')
     const header =
-      `🦠 เคสเฝ้าระวังโรค (506) ใหม่ ${rows.length} ราย\n` +
+      `${options.heading ?? `🦠 เคสเฝ้าระวังโรค (506) ใหม่ ${rows.length} ราย`}\n` +
       `${now.toFormat('dd/MM')}/${now.year + 543} ${now.toFormat('HH:mm')}`
 
     const byDisease = new Map<string, SurveilRow[]>()
@@ -387,6 +483,7 @@ export class CdcuWatcher {
             where || null,
             row.department,
             row.status_name,
+            options.showDate ? `รายงาน ${shortThaiDate(row.report_date) ?? '-'}` : null,
           ]
             .filter(Boolean)
             .join(' · ')

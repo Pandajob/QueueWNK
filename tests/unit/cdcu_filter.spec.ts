@@ -1,6 +1,7 @@
 import { test } from '@japa/runner'
 
-import { AFP_CODE, skipReasonOf } from '#services/cdcu_watcher'
+import { AFP_CODE, CdcuWatcher, chunkCases, skipReasonOf } from '#services/cdcu_watcher'
+import type { SurveilRow } from '#services/cdcu_watcher'
 
 const defaults = { afpMaxAge: 15, repeatDays: 30 }
 
@@ -49,5 +50,62 @@ test.group('ตัวกรองเคส 506 ก่อนแจ้งกลุ
 
   test('รายงานแรกของคนนั้นแจ้งตามปกติ', ({ assert }) => {
     assert.isNull(skipReasonOf({ code506: 66, age_y: 30 }, defaults, 0))
+  })
+})
+
+function caseOf(sv: number, overrides: Partial<SurveilRow> = {}): SurveilRow {
+  return {
+    sv_number: sv,
+    hn: '0000001',
+    code506: 66,
+    disease_name: 'ไข้เลือดออก',
+    pdx: 'A90',
+    report_date: '2026-09-05',
+    vstdate: '2026-09-05',
+    ptstat: '1',
+    status_name: 'ยังรักษาอยู่',
+    moo: '6',
+    tambon: 'ตัวอย่าง',
+    department: 'OPD',
+    last_update: null,
+    pname: 'นาย',
+    fname: 'ทดสอบ',
+    lname: 'ระบบ',
+    mobile_phone: null,
+    home_phone: null,
+    age_y: 30,
+    ...overrides,
+  }
+}
+
+const hidden = { includeHn: false, includeName: false, includePhone: false }
+
+test.group('ข้อความเคสย้อนหลัง', () => {
+  test('หัวข้อความเปลี่ยนได้ และใส่วันที่รายงานทุกเคส', ({ assert }) => {
+    const text = new CdcuWatcher().buildMessage([caseOf(1)], hidden, {
+      heading: 'เคส 506 ย้อนหลัง — ไม่ใช่เคสใหม่',
+      showDate: true,
+    })
+
+    assert.isTrue(text.startsWith('เคส 506 ย้อนหลัง — ไม่ใช่เคสใหม่\n'))
+    assert.notInclude(text, 'ใหม่ 1 ราย')
+    assert.include(text, 'รายงาน 5/9/69')
+  })
+
+  test('ข้อความปกติไม่มีวันที่ และหัวเหมือนเดิม', ({ assert }) => {
+    const text = new CdcuWatcher().buildMessage([caseOf(1)], hidden)
+    assert.include(text, 'เคสเฝ้าระวังโรค (506) ใหม่ 1 ราย')
+    assert.notInclude(text, 'รายงาน 5/9/69')
+  })
+
+  test('ซอยเคสจำนวนมากให้ทุกข้อความไม่เกินเพดาน ไม่มีเคสหล่น', ({ assert }) => {
+    const watcher = new CdcuWatcher()
+    const rows = Array.from({ length: 150 }, (_, index) => caseOf(index + 1))
+    const build = (part: SurveilRow[]) => watcher.buildMessage(part, hidden, { showDate: true })
+    const chunks = chunkCases(rows, build)
+
+    assert.isAbove(chunks.length, 1)
+    assert.equal(chunks.flat().length, 150)
+    for (const part of chunks) assert.isAtMost([...build(part)].length, 3800)
   })
 })
