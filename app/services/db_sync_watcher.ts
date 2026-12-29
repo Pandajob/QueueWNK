@@ -8,9 +8,13 @@ import { dispatch } from '#services/notify_dispatcher'
 import { scrubCid } from '#services/notify_client'
 import {
   CLOCK_SKEW_WARN_SECONDS,
+  DISK_FREE_WARN_PERCENT,
   METRICS,
   ROLE_LABELS,
+  diskFreePercent,
   runSyncCheck,
+  storageSummary,
+  systemSummary,
 } from '#services/db_sync_checker'
 import type { SyncReport } from '#services/db_sync_checker'
 import { buildSyncFlex } from '#services/db_sync_flex'
@@ -89,6 +93,10 @@ export function buildSyncMessage(report: SyncReport, title = 'ตรวจฐา
         .join(' · ')
 
       lines.push(`${mark} ${identity}`)
+      const storage = storageSummary(host)
+      if (storage) lines.push(`   ${storage}`)
+      const system = systemSummary(host)
+      if (system) lines.push(`   ${system}`)
       lines.push('   ' + METRICS.map((m) => `${m.label} ${host.counts[m.key] ?? '—'}`).join(' · '))
 
       const repParts = [
@@ -119,6 +127,22 @@ export function buildSyncMessage(report: SyncReport, title = 'ตรวจฐา
       '',
       `⚠️ ${report.writableReplicas.join(', ')} เป็นตัวตามแต่ยังเขียนได้ — ` +
         `ถ้ามีใครเขียนลงเครื่องนี้ตรง ๆ แถวนั้นจะไม่ไหลกลับไปหาแหล่งหลัก`
+    )
+  }
+
+  for (const host of up.filter((h) => (report.lowDiskHosts ?? []).includes(h.host))) {
+    lines.push(
+      '',
+      `⚠️ ดิสก์ฐานข้อมูลของ ${host.hostname ?? host.host} เหลือ ${diskFreePercent(host.disk)}% ` +
+        `(ต่ำกว่า ${DISK_FREE_WARN_PERCENT}%) — เต็มเมื่อไร MariaDB หยุดรับการเขียนทันที`
+    )
+  }
+
+  const diskErrors = up.filter((h) => !h.disk && h.diskError)
+  if (diskErrors.length) {
+    lines.push(
+      '',
+      'อ่านพื้นที่ดิสก์ไม่ได้: ' + diskErrors.map((h) => `${h.host} (${h.diskError})`).join(' · ')
     )
   }
 

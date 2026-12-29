@@ -1,6 +1,17 @@
 import { DateTime } from 'luxon'
 
-import { METRICS, ROLE_LABELS, VERDICT_LABELS } from '#services/db_sync_checker'
+import {
+  DISK_FREE_WARN_PERCENT,
+  METRICS,
+  ROLE_LABELS,
+  VERDICT_LABELS,
+  diskFreePercent,
+  memoryLabel,
+  shortKernel,
+  shortOs,
+  shortVersion,
+} from '#services/db_sync_checker'
+import { formatBytes } from '#services/zabbix_agent'
 import type { HostProbe, SyncReport } from '#services/db_sync_checker'
 import type { LineMessage } from '#services/notify_client'
 
@@ -212,6 +223,32 @@ function hostCard(probe: HostProbe, report: SyncReport, commonGtid: string | nul
     })
   }
 
+  const version = shortVersion(probe.version)
+  if (version) rows.push(pair('เวอร์ชัน', version, C.body))
+  if (probe.dbSizeBytes !== null && probe.dbSizeBytes !== undefined) {
+    rows.push(pair('ขนาดฐาน', formatBytes(probe.dbSizeBytes), C.body))
+  }
+  if (probe.disk) {
+    const free = diskFreePercent(probe.disk) ?? 0
+    rows.push(
+      pair(
+        'ดิสก์ว่าง',
+        `${formatBytes(probe.disk.freeBytes)} / ${formatBytes(probe.disk.totalBytes)} (${free}%)`,
+        free < DISK_FREE_WARN_PERCENT ? C.bad : C.body,
+        free < DISK_FREE_WARN_PERCENT
+      )
+    )
+  } else if (probe.diskError) {
+    rows.push(pair('ดิสก์ว่าง', 'อ่านไม่ได้', C.muted))
+  }
+
+  const os = shortOs(probe.os)
+  if (os) rows.push(pair('ระบบปฏิบัติการ', os, C.body))
+  if (probe.kernel) rows.push(pair('kernel', shortKernel(probe.kernel)!, C.body))
+  const memory = memoryLabel(probe.memory)
+  if (memory) rows.push(pair('RAM ใช้', memory, C.body))
+  else if (probe.systemError) rows.push(pair('RAM ใช้', 'อ่านไม่ได้', C.muted))
+
   // GTID ที่ตรงกันทุกเครื่องย้ายไปบอกทีเดียวท้ายการ์ด ตรงนี้เหลือเฉพาะตัวที่ต่าง
   if (rep?.gtidCurrent && rep.gtidCurrent !== commonGtid) {
     rows.push(pair('GTID', rep.gtidCurrent, C.body))
@@ -316,6 +353,11 @@ function notesBox(report: SyncReport) {
     notes.push(
       `⚠ ${report.writableReplicas.join(', ')} เป็นตัวตามแต่ยังเขียนได้ — ` +
         `ถ้ามีใครเขียนลงเครื่องนี้ตรง ๆ แถวนั้นจะไม่ไหลกลับไปหาแหล่งหลัก`
+    )
+  }
+  for (const host of report.lowDiskHosts ?? []) {
+    notes.push(
+      `⚠ ดิสก์ฐานข้อมูลของ ${host} ต่ำกว่า ${DISK_FREE_WARN_PERCENT}% — เต็มแล้ว MariaDB หยุดรับการเขียน`
     )
   }
   if (report.verdict === 'diverged') {

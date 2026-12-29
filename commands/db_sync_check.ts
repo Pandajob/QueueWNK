@@ -22,7 +22,7 @@ export default class DbSyncCheck extends BaseCommand {
   async run() {
     const { DbSyncSetting } = await import('#models/db_sync')
     const { DbSyncWatcher, buildSyncMessage } = await import('#services/db_sync_watcher')
-    const { METRICS } = await import('#services/db_sync_checker')
+    const { METRICS, storageSummary, systemSummary } = await import('#services/db_sync_checker')
 
     const settings = await DbSyncSetting.current()
     const watcher = new DbSyncWatcher()
@@ -52,6 +52,10 @@ export default class DbSyncCheck extends BaseCommand {
       this.logger.log(
         `    read_only  = ${probe.readOnly ? 'ON' : 'OFF'}  นาฬิกาต่างจากเรา ${probe.clockSkewSeconds} วิ`
       )
+      this.logger.log(`    ${storageSummary(probe) || '—'}`)
+      if (probe.diskError) this.logger.log(`    ดิสก์: ${probe.diskError}`)
+      this.logger.log(`    ${systemSummary(probe) || '—'}`)
+      if (probe.systemError) this.logger.log(`    ระบบ/RAM: ${probe.systemError}`)
       for (const metric of METRICS) {
         this.logger.log(`    ${metric.label.padEnd(22)} ${probe.counts[metric.key] ?? '—'}`)
       }

@@ -5,7 +5,17 @@ import HosxpConnection from '#models/hosxp_connection'
 import { DbHost, DbSyncSetting, MESSAGE_STYLE_LABELS } from '#models/db_sync'
 import { NotifyGroup } from '#models/notify_system'
 import { DbSyncWatcher, buildSyncMessage } from '#services/db_sync_watcher'
-import { METRICS, ROLE_LABELS, VERDICT_LABELS } from '#services/db_sync_checker'
+import {
+  METRICS,
+  ROLE_LABELS,
+  VERDICT_LABELS,
+  diskFreePercent,
+  memoryLabel,
+  shortKernel,
+  shortOs,
+  shortVersion,
+} from '#services/db_sync_checker'
+import { formatBytes } from '#services/zabbix_agent'
 import { dbSyncValidator } from '#validators/notify'
 import { audit, diff } from '#services/audit'
 
@@ -49,6 +59,12 @@ export default class DbSyncController {
       metrics: METRICS,
       verdictLabels: VERDICT_LABELS,
       roleLabels: ROLE_LABELS,
+      shortVersion,
+      formatBytes,
+      diskFreePercent,
+      memoryLabel,
+      shortOs,
+      shortKernel,
       messageStyles: Object.entries(MESSAGE_STYLE_LABELS).map(([value, label]) => ({
         value,
         label,

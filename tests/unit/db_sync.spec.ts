@@ -53,6 +53,15 @@ function probe(
     serverId: '1',
     readOnly: false,
     logBin: true,
+    version: '12.3.2-MariaDB-log',
+    dataDir: '/var/lib/mysql/',
+    dbSizeBytes: 148_000_000_000,
+    disk: { mount: '/var', totalBytes: 800 * 2 ** 30, freeBytes: 440 * 2 ** 30 },
+    diskError: null,
+    os: 'AlmaLinux 10.3 (Mauve Lion)',
+    kernel: '6.12.0-264.17.1.el10_3.x86_64',
+    memory: { totalBytes: 78 * 2 ** 30, availableBytes: 51 * 2 ** 30 },
+    systemError: null,
     dbNow: '2026-08-05 12:00:00',
     clockSkewSeconds: 0,
     durationMs: 10,
@@ -74,6 +83,15 @@ function down(host: string, error = 'Access denied') {
     serverId: null,
     readOnly: null,
     logBin: null,
+    version: null,
+    dataDir: null,
+    dbSizeBytes: null,
+    disk: null,
+    diskError: null,
+    os: null,
+    kernel: null,
+    memory: null,
+    systemError: null,
     dbNow: null,
     clockSkewSeconds: null,
     counts: {},
@@ -472,5 +490,53 @@ test.group('ข้อความแจ้งเตือนฐานข้อ�
     )
 
     assert.include(buildSyncMessage(report), 'DBA')
+  })
+})
+
+test.group('เวอร์ชัน ขนาดฐาน และพื้นที่ดิสก์', () => {
+  const GB = 2 ** 30
+
+  test('ข้อความบอกเวอร์ชัน ขนาดฐาน และดิสก์ว่างทุกเครื่อง', ({ assert }) => {
+    const report = compareProbes([probe('a', same), probe('b', same)], THRESHOLDS)
+    const text = buildSyncMessage(report)
+
+    assert.include(text, 'MariaDB 12.3.2 · ฐาน 138 GB · ดิสก์ว่าง 440 GB / 800 GB (55%)')
+    assert.include(
+      text,
+      'AlmaLinux 10.3 · kernel 6.12.0-264.17.1 · RAM ใช้ 27.0 GB / 78.0 GB (35%)'
+    )
+    assert.deepEqual(report.lowDiskHosts, [])
+  })
+
+  test('ดิสก์เหลือน้อยขึ้นคำเตือน แต่ไม่เปลี่ยนผลเทียบข้อมูล', ({ assert }) => {
+    const low = { mount: '/var/lib/mysql', totalBytes: 300 * GB, freeBytes: 30 * GB }
+    const report = compareProbes([probe('a', same), probe('b', same, { disk: low })], THRESHOLDS)
+
+    assert.deepEqual(report.lowDiskHosts, ['b'])
+    assert.equal(report.verdict, 'ok')
+    assert.include(buildSyncMessage(report), 'เหลือ 10%')
+  })
+
+  test('agent ไม่ตอบก็ยังเทียบข้อมูลได้ และบอกว่าอ่านดิสก์ไม่ได้', ({ assert }) => {
+    const report = compareProbes(
+      [
+        probe('a', same),
+        probe('b', same, { disk: null, diskError: 'ต่อ agent ไม่ได้ (EHOSTUNREACH)' }),
+      ],
+      THRESHOLDS
+    )
+
+    assert.equal(report.verdict, 'ok')
+    assert.include(
+      buildSyncMessage(report),
+      'อ่านพื้นที่ดิสก์ไม่ได้: b (ต่อ agent ไม่ได้ (EHOSTUNREACH))'
+    )
+  })
+
+  test('การ์ดยังไม่เกินเพดาน 10 KB เมื่อมีสามเครื่อง', ({ assert }) => {
+    const report = compareProbes([probe('a', same), probe('b', same), probe('c', same)], THRESHOLDS)
+    for (const message of buildSyncFlex(report)) {
+      assert.isAtMost(Buffer.byteLength(JSON.stringify(message), 'utf8'), 10 * 1024)
+    }
   })
 })

@@ -77,6 +77,54 @@
               @end
             </tr>
             <tr>
+              <td>เวอร์ชัน</td>
+              @each (probe in lastReport.hosts)
+                <td class="right">{{ shortVersion(probe.version) ?? '—' }}</td>
+              @end
+            </tr>
+            <tr>
+              <td>ขนาดฐาน</td>
+              @each (probe in lastReport.hosts)
+                <td class="right">{{ probe.dbSizeBytes === null || probe.dbSizeBytes === undefined ? '—' : formatBytes(probe.dbSizeBytes) }}</td>
+              @end
+            </tr>
+            <tr>
+              <td>ดิสก์ว่าง</td>
+              @each (probe in lastReport.hosts)
+                <td class="right">
+                  @if (probe.disk)
+                    <span class="{{ diskFreePercent(probe.disk) < 15 ? 'tag fail' : '' }}">
+                      {{ formatBytes(probe.disk.freeBytes) }} / {{ formatBytes(probe.disk.totalBytes) }}
+                      ({{ diskFreePercent(probe.disk) }}%)
+                    </span>
+                    <div class="hint">{{ probe.disk.mount }}</div>
+                  @elseif (probe.diskError)
+                    <span class="hint" title="{{ probe.diskError }}">อ่านไม่ได้</span>
+                    <div class="hint">{{ probe.diskError }}</div>
+                  @else
+                    —
+                  @end
+                </td>
+              @end
+            </tr>
+            <tr>
+              <td>ระบบปฏิบัติการ</td>
+              @each (probe in lastReport.hosts)
+                <td class="right">
+                  {{ shortOs(probe.os) ?? (probe.systemError ? 'อ่านไม่ได้' : '—') }}
+                  @if (probe.kernel)
+                    <div class="hint">kernel {{ shortKernel(probe.kernel) }}</div>
+                  @end
+                </td>
+              @end
+            </tr>
+            <tr>
+              <td>RAM ใช้</td>
+              @each (probe in lastReport.hosts)
+                <td class="right">{{ memoryLabel(probe.memory) ?? (probe.systemError ? 'อ่านไม่ได้' : '—') }}</td>
+              @end
+            </tr>
+            <tr>
               <td>server_id</td>
               @each (probe in lastReport.hosts)
                 <td class="right">{{ probe.serverId ?? '—' }}</td>

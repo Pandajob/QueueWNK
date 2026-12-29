@@ -4,6 +4,8 @@ import HosxpConnection from '#models/hosxp_connection'
 import { DbHost } from '#models/db_sync'
 import type { HostStatus } from '#models/db_sync'
 import { HosxpClient } from '#services/hosxp_client'
+import { diskForPath, formatBytes, systemInfo } from '#services/zabbix_agent'
+import type { DiskUsage, MemoryUsage } from '#services/zabbix_agent'
 
 /**
  * เทียบว่าเครื่องฐานข้อมูลหลายเครื่องมีข้อมูล "เท่ากัน" ไหม
@@ -70,6 +72,9 @@ export const METRICS: Metric[] = [
     byVnRange: false,
   },
 ]
+
+/** ดิสก์ของฐานข้อมูลเหลือน้อยกว่านี้ (%) ขึ้นคำเตือนในข้อความ */
+export const DISK_FREE_WARN_PERCENT = 15
 
 /** นาฬิกาห่างกันเกินนี้ถือว่าผิดปกติ — vn สร้างจากเวลาเครื่อง เพี้ยนแล้วชนกันได้ */
 export const CLOCK_SKEW_WARN_SECONDS = 120
@@ -145,6 +150,19 @@ export type HostProbe = {
   serverId: string | null
   readOnly: boolean | null
   logBin: boolean | null
+  /** เช่น `12.3.2-MariaDB-log` */
+  version: string | null
+  dataDir: string | null
+  /** ข้อมูล + index ของฐานที่เราเชื่อมอยู่ (information_schema ประมาณการ ไม่ใช่ขนาดไฟล์เป๊ะ) */
+  dbSizeBytes: number | null
+  /** พาร์ทิชันที่ datadir อยู่ จาก zabbix-agent — null = ถามไม่ได้ ดู diskError */
+  disk: DiskUsage | null
+  diskError: string | null
+  /** จาก zabbix-agent เช่นเดียวกับดิสก์ — null = ถามไม่ได้ ดู systemError */
+  os: string | null
+  kernel: string | null
+  memory: MemoryUsage | null
+  systemError: string | null
   /** เวลาที่เครื่องนั้นบอก */
   dbNow: string | null
   /** บวก = เครื่องนั้นเดินเร็วกว่าเรา */
@@ -196,6 +214,8 @@ export type SyncReport = {
   stoppedReplicas: string[]
   /** เครื่องที่เป็นตัวตามแต่ยังเขียนได้ — ไม่ใช่ error วันนี้ แต่เป็นความเสี่ยง */
   writableReplicas: string[]
+  /** เครื่องที่ดิสก์ของฐานข้อมูลเหลือน้อยกว่า DISK_FREE_WARN_PERCENT */
+  lowDiskHosts: string[]
   /** true = ควรบอกทีมงาน */
   shouldAlert: boolean
   /** ใช้เทียบว่า "ปัญหาเดิมหรือปัญหาใหม่" ตอนคุม throttle */
@@ -334,6 +354,15 @@ export async function probeHost(
     serverId: null,
     readOnly: null,
     logBin: null,
+    version: null,
+    dataDir: null,
+    dbSizeBytes: null,
+    disk: null,
+    diskError: null,
+    os: null,
+    kernel: null,
+    memory: null,
+    systemError: null,
     dbNow: null,
     clockSkewSeconds: null,
     durationMs: null,
@@ -365,7 +394,8 @@ export async function probeHost(
   try {
     const vars = await client.select<{ Variable_name: string; Value: string }>(
       `SHOW VARIABLES WHERE Variable_name IN
-         ('hostname','server_id','read_only','log_bin','binlog_format','log_slave_updates')`
+         ('hostname','server_id','read_only','log_bin','binlog_format','log_slave_updates',
+          'version','datadir')`
     )
     const get = (name: string) => vars.find((v) => v.Variable_name === name)?.Value ?? null
     const onOff = (name: string) => (get(name) === null ? null : get(name) === 'ON')
@@ -374,6 +404,8 @@ export async function probeHost(
     probe.serverId = get('server_id')
     probe.readOnly = onOff('read_only')
     probe.logBin = onOff('log_bin')
+    probe.version = get('version')
+    probe.dataDir = get('datadir')
 
     probe.replication = await readReplication(client, {
       readOnly: probe.readOnly,
@@ -398,6 +430,15 @@ export async function probeHost(
       probe.latest[metric.key] = row?.mx ? String(row.mx) : null
     }
 
+    // นับจาก information_schema ราว 0.4 วิต่อเครื่อง (7,500 ตาราง) — ช้ากว่านี้มากเมื่อไร
+    // ให้ดู innodb_stats_on_metadata ว่ายังปิดอยู่ไหม
+    const [size] = await client.select<{ bytes: number | string | null }>(
+      `SELECT SUM(DATA_LENGTH + INDEX_LENGTH) AS bytes
+         FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()`
+    )
+    probe.dbSizeBytes =
+      size?.bytes === null || size?.bytes === undefined ? null : Number(size.bytes)
+
     probe.ok = true
     probe.status = 'ok'
   } catch (error) {
@@ -406,8 +447,97 @@ export async function probeHost(
     await client.close()
   }
 
+  // ดิสก์ถามคนละช่องทางกับฐานข้อมูล ถามไม่ได้ก็ไม่ทำให้เครื่องนี้ "ต่อไม่ได้"
+  if (probe.ok) {
+    const [disk, system] = await Promise.allSettled([
+      diskForPath(target.host, probe.dataDir ?? '/var/lib/mysql'),
+      systemInfo(target.host),
+    ])
+
+    if (disk.status === 'fulfilled') probe.disk = disk.value
+    else probe.diskError = String(disk.reason?.message ?? disk.reason).slice(0, 200)
+
+    if (system.status === 'fulfilled') Object.assign(probe, system.value)
+    else probe.systemError = String(system.reason?.message ?? system.reason).slice(0, 200)
+  }
+
   probe.durationMs = Date.now() - started
   return probe
+}
+
+/** `12.3.2-MariaDB-log` → `MariaDB 12.3.2` */
+export function shortVersion(version: string | null | undefined) {
+  if (!version) return null
+  const [number] = version.split('-')
+  const product = /mariadb/i.test(version) ? 'MariaDB' : /mysql/i.test(version) ? 'MySQL' : null
+  return product ? `${product} ${number}` : number
+}
+
+/**
+ * เวอร์ชัน · ขนาดฐาน · ดิสก์ว่าง ในบรรทัดเดียว ใช้ทั้งข้อความและการ์ด
+ * ถามดิสก์ไม่ได้ก็บอกตรง ๆ ไม่ปล่อยให้หายไปเฉย ๆ จนคนนึกว่าไม่ได้ตรวจ
+ */
+export function storageSummary(
+  probe: Pick<HostProbe, 'version' | 'dbSizeBytes' | 'disk' | 'diskError'>
+) {
+  const free = diskFreePercent(probe.disk)
+  return [
+    shortVersion(probe.version),
+    probe.dbSizeBytes === null || probe.dbSizeBytes === undefined
+      ? null
+      : `ฐาน ${formatBytes(probe.dbSizeBytes)}`,
+    probe.disk
+      ? `ดิสก์ว่าง ${formatBytes(probe.disk.freeBytes)} / ${formatBytes(probe.disk.totalBytes)} (${free}%)`
+      : probe.diskError
+        ? 'ดิสก์: อ่านไม่ได้'
+        : null,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+}
+
+/** `AlmaLinux 10.3 (Mauve Lion)` → `AlmaLinux 10.3` */
+export function shortOs(os: string | null | undefined) {
+  if (!os) return null
+  return os.replace(/\s*\(.*\)\s*$/, '').trim() || os
+}
+
+/** `6.12.0-264.17.1.el10_3.x86_64` → `6.12.0-264.17.1` */
+export function shortKernel(kernel: string | null | undefined) {
+  if (!kernel) return null
+  return kernel.replace(/\.(el\d|fc\d|x86_64|aarch64).*$/, '')
+}
+
+/** % ของ RAM ที่ใช้ไป ปัดเป็นจำนวนเต็ม */
+export function memoryUsedPercent(memory: MemoryUsage | null | undefined) {
+  if (!memory || memory.totalBytes <= 0) return null
+  return Math.round(((memory.totalBytes - memory.availableBytes) / memory.totalBytes) * 100)
+}
+
+/** `27.0 GB / 78.0 GB (35%)` */
+export function memoryLabel(memory: MemoryUsage | null | undefined) {
+  if (!memory) return null
+  const used = Math.max(0, memory.totalBytes - memory.availableBytes)
+  return `${formatBytes(used)} / ${formatBytes(memory.totalBytes)} (${memoryUsedPercent(memory)}%)`
+}
+
+/** ระบบปฏิบัติการ · kernel · RAM ในบรรทัดเดียว */
+export function systemSummary(probe: Pick<HostProbe, 'os' | 'kernel' | 'memory' | 'systemError'>) {
+  if (!probe.os && !probe.memory) return probe.systemError ? 'ระบบ/RAM: อ่านไม่ได้' : null
+
+  return [
+    shortOs(probe.os),
+    probe.kernel ? `kernel ${shortKernel(probe.kernel)}` : null,
+    probe.memory ? `RAM ใช้ ${memoryLabel(probe.memory)}` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+}
+
+/** % ที่ยังว่าง ปัดหนึ่งตำแหน่ง */
+export function diskFreePercent(disk: DiskUsage | null | undefined) {
+  if (!disk || disk.totalBytes <= 0) return null
+  return Math.round((disk.freeBytes / disk.totalBytes) * 1000) / 10
 }
 
 /**
@@ -434,6 +564,7 @@ export function compareProbes(probes: HostProbe[], thresholds: SyncThresholds): 
     gtidLagMax: null,
     stoppedReplicas: [],
     writableReplicas: [],
+    lowDiskHosts: [],
     shouldAlert: false,
     signature: 'no_data',
   }
@@ -541,6 +672,13 @@ export function compareProbes(probes: HostProbe[], thresholds: SyncThresholds): 
 
   const writableReplicas = usable.filter((p) => p.replication?.writableReplica).map((p) => p.host)
 
+  const lowDiskHosts = usable
+    .filter((p) => {
+      const free = diskFreePercent(p.disk)
+      return free !== null && free < DISK_FREE_WARN_PERCENT
+    })
+    .map((p) => p.host)
+
   // --- ปักธงสถานะรายเครื่อง --------------------------------------------------
   for (const probe of probes) {
     if (!probe.ok) {
@@ -604,6 +742,7 @@ export function compareProbes(probes: HostProbe[], thresholds: SyncThresholds): 
     gtidLagMax,
     stoppedReplicas,
     writableReplicas,
+    lowDiskHosts,
     shouldAlert,
     // ปัญหาคนละเรื่องต้องแจ้งได้ทันทีแม้เพิ่งแจ้งเรื่องก่อนไป จึงใส่ทั้งชนิดและตัวเครื่อง
     signature: [
